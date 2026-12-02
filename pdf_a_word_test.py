@@ -252,7 +252,8 @@ class Rechazos(Base):
             page.insert_textbox(pymupdf.Rect(310, 60, 550, 780), texto, fontsize=10)
         pdf = self.ruta("c.pdf")
         doc.save(pdf)
-        self.assertEqual(self.rechazo(pdf), {"refused": "PDF_UNSUPPORTED", "reason": "layout"})
+        # Desde la 1.6.0, antes de convertir (las dos páginas a dos columnas por la geometría).
+        self.assertEqual(self.rechazo(pdf), {"refused": "PDF_UNSUPPORTED", "reason": "layout", "columns_pages": 2})
 
     def test_memoria_agotada(self):
         # Con tantos trabajos «a la vez», cada uno tiene unos 120 MB de memoria virtual: ni carga pdf2docx.
@@ -419,7 +420,7 @@ class TextoCompleto(Base):
         pdf = self.ruta("mixto.pdf")
         mixto(pdf, origen)
         real = pdf_a_word.missing_text
-        pdf_a_word.missing_text = lambda *a: (100, 1, 40, 0)
+        pdf_a_word.missing_text = lambda *a, **k: (100, 1, 40, 0)
         self.addCleanup(setattr, pdf_a_word, "missing_text", real)
         salida = self.ruta("s.docx")
         with self.assertRaises(pdf_a_word.Refused) as r:
@@ -792,6 +793,320 @@ class FormaDeLaPagina(Base):
 
     def test_pagina_llena_no_da_salto(self):
         self.assertEqual(self.paginas(19), 0)
+
+
+# --- Escaneos: segundo intento (desde la 1.6.0) -----------------------------------------------
+
+
+def capa_ocr(doc, page, lineas):
+    """Capa de OCR como la de la web (pdf-lib): por línea, BT con 3 Tr, Helvetica del alto de la
+    línea, Tz para el ancho y un Td por palabra. `lineas`: [(x, y_base, cuerpo, tz, [palabras])] o,
+    con un sexto elemento, los desplazamientos (dx, dy) de cada palabra tras la primera."""
+    page.insert_font(fontname="Helv")
+    ops = ["q"]
+    for x, y, cuerpo, tz, palabras, *saltos in lineas:
+        ops.append(f"BT 3 Tr /Helv {cuerpo} Tf {tz} Tz 1 0 0 1 {x} {page.rect.height - y} Tm")
+        for i, w in enumerate(palabras):
+            t = w + (" " if i < len(palabras) - 1 else "")
+            if i and saltos:
+                ops.append(f"{saltos[0][i - 1][0]} {saltos[0][i - 1][1]} Td")
+            elif i:
+                ops.append(f"{pymupdf.get_text_length(palabras[i - 1] + ' ', 'helv', cuerpo) * tz / 100:.3f} 0 Td")
+            ops.append(f"<{t.encode('cp1252').hex()}> Tj")
+        ops.append("ET")
+    ops.append("Q")
+    page.wrap_contents()
+    xref = doc.get_new_xref()
+    doc.update_object(xref, "<<>>")
+    doc.update_stream(xref, "\n".join(ops).encode("latin-1"))
+    contents = page.get_contents()
+    doc.xref_set_key(page.xref, "Contents", "[" + " ".join(f"{c} 0 R" for c in contents + [xref]) + "]")
+
+
+def renglones(prefijo, n, x, y0, ancho_palabras=6, interlinea=16, cuerpo=11):
+    return [(x, y0 + i * interlinea, cuerpo, 100, [f"{prefijo}{i:02d}{j}" for j in range(ancho_palabras)])
+            for i in range(n)]
+
+
+def escaneo(path, tipos):
+    """PDF escaneado con la capa de la web. `tipos`, por página: «una» (una columna), «dos» (dos
+    bloques de texto con una franja vacía en medio, toda la página), «mitad» (una columna y, abajo,
+    dos bloques en una cuarta parte de la página), «margen» (una columna y una banda vertical al
+    margen, palabra a palabra como la reconoce Tesseract), «solapadas» (una columna con dos líneas
+    distintas en el mismo sitio)."""
+    doc = pymupdf.open()
+    gris = pymupdf.Pixmap(pymupdf.csGRAY, pymupdf.IRect(0, 0, 60, 85), False)
+    gris.clear_with(235)
+    for n, tipo in enumerate(tipos):
+        page = doc.new_page(width=595, height=842)
+        page.insert_image(page.rect, pixmap=gris)
+        p = f"P{n}x"
+        if tipo == "dos":
+            lineas = renglones(p + "Izq", 40, 60, 80, 4) + renglones(p + "Der", 40, 320, 80, 4)
+        elif tipo == "mitad":
+            lineas = (renglones(p + "Cue", 30, 60, 80) + renglones(p + "Izq", 12, 60, 590, 3)
+                      + renglones(p + "Der", 12, 320, 590, 3))
+        else:
+            lineas = renglones(p + "Cue", 40, 60, 80)
+        if tipo == "margen":
+            # La banda entera es una línea de Tesseract: el cuerpo, el alto de la banda (480 pt),
+            # comprimido con Tz hasta unos 7 pt de ancho, y cada palabra 40 pt más arriba (así la
+            # escribe la web; x11 es igual con el texto de verdad).
+            palabras = [f"Banda{i:02d}" for i in range(8)]
+            tz = 100 * 7 / pymupdf.get_text_length(" ".join(palabras), "helv", 480)
+            lineas += [(16, 700, 480, round(tz, 4), palabras, [(0, 40)] * 7)]
+        if tipo == "solapadas":
+            lineas += [(60, 80, 11, 100, ["Solapada", "distinta", "encima", "Zeta"])]
+        capa_ocr(doc, page, lineas)
+    doc.save(path)
+
+
+def palabras_en_orden(docx, prefijos):
+    texto = pdf_a_word.docx_text(docx)
+    return [texto.find(pdf_a_word._norm(p)) for p in prefijos]
+
+
+def primera_pasada(pdf, carpeta):
+    """El informe de la conversión normal sola (sin el segundo intento): {} si convierte."""
+    salida = os.path.join(carpeta, "primera.docx")
+    try:
+        pdf_a_word.convert(pdf, salida, pdf_a_word.DEFAULT_MAX_PAGES)
+    except pdf_a_word.Refused as r:
+        return r.report
+    finally:
+        if os.path.exists(salida):
+            os.unlink(salida)
+    return {}
+
+
+class SegundoIntento(Base):
+    """Escaneos: el segundo intento tras un rechazo por layout u ocr_text."""
+
+    def dos(self, pdf, *opciones):
+        return (None, primera_pasada(pdf, self.dir), None, None), self.convertir(pdf, *opciones)
+
+    def test_pocas_paginas_a_dos_columnas_se_convierten_en_orden(self):
+        pdf = self.ruta("a.pdf")
+        escaneo(pdf, ["una", "una", "mitad", "una", "dos", "una", "una"])
+        (_, hoy, _, _), (codigo, rep, salida, quedan) = self.dos(pdf)
+        self.assertEqual(hoy, {"refused": "PDF_UNSUPPORTED", "reason": "layout"})
+        self.assertEqual(codigo, 0, salida)
+        self.assertNotIn("refused", rep)
+        self.assertEqual((rep["layout_pages"], rep["columns_pages"], rep["simple"]), ([3, 5], 1, False))
+        self.assertEqual((rep["ocr_words_missing"], rep["ocr_lines_missing"]), (0, 0))
+        self.assertEqual(quedan, ["informe.json", "salida.docx"])
+        self.assertEqual(texto_docx(self.ruta("salida.docx")).count("<w:sectPr"), 1)
+        # La columna izquierda entera antes que la derecha, en las dos páginas.
+        for n, filas in ((2, 12), (4, 40)):
+            izq = palabras_en_orden(self.ruta("salida.docx"), [f"P{n}xIzq{i:02d}0" for i in range(filas)])
+            der = palabras_en_orden(self.ruta("salida.docx"), [f"P{n}xDer{i:02d}0" for i in range(filas)])
+            self.assertTrue(all(i >= 0 for i in izq + der))
+            self.assertEqual(izq, sorted(izq))
+            self.assertEqual(der, sorted(der))
+            self.assertLess(max(izq), min(der))
+
+    def test_mayoria_a_columnas_de_verdad_se_rechaza(self):
+        # COLUMNS_DOC_SHARE = 0,5: con 3 de 5 páginas a dos columnas se rechaza; con 2 de 5, no (y
+        # una página con dos columnas en una cuarta parte no cuenta como «de verdad»).
+        for tipos, rechazo in ((["dos", "dos", "una", "dos", "una"], True),
+                               (["dos", "una", "una", "dos", "una"], False),
+                               (["mitad", "mitad", "mitad", "dos", "una"], False)):
+            with self.subTest(tipos=tipos):
+                pdf = self.ruta("c.pdf")
+                escaneo(pdf, tipos)
+                codigo, rep, salida, _ = self.convertir(pdf)
+                self.assertEqual(codigo, 0, salida)
+                verdad = tipos.count("dos")
+                if rechazo:
+                    self.assertEqual(rep, {"refused": "PDF_UNSUPPORTED", "reason": "layout", "columns_pages": verdad})
+                else:
+                    self.assertEqual(rep["columns_pages"], verdad)
+                    self.assertEqual(len(rep["layout_pages"]), len(tipos) - tipos.count("una"))
+
+    def test_banda_vertical_al_margen(self):
+        pdf = self.ruta("b.pdf")
+        escaneo(pdf, ["una", "margen", "una"])
+        (_, hoy, _, _), (codigo, rep, salida, _) = self.dos(pdf)
+        self.assertEqual((hoy["refused"], hoy["reason"]), ("PDF_UNSUPPORTED", "ocr_text"))
+        self.assertGreater(hoy["ocr_words_missing"], 0)
+        self.assertEqual(codigo, 0, salida)
+        self.assertEqual((rep["odd_text_pages"], rep["layout_pages"], rep["simple"]), ([2], [], False))
+        self.assertEqual((rep["ocr_words_missing"], rep["ocr_lines_missing"]), (0, 0))
+        posiciones = palabras_en_orden(self.ruta("salida.docx"), [f"Banda{i:02d}" for i in range(8)])
+        self.assertTrue(all(p >= 0 for p in posiciones))
+
+    def test_red_de_seguridad_texto_simple(self):
+        # Dos líneas distintas en el mismo sitio: pdf2docx descarta una y no hay nada anómalo que
+        # arreglar; el .docx de texto simple lleva todo el texto.
+        pdf = self.ruta("s.pdf")
+        escaneo(pdf, ["una", "solapadas"])
+        (_, hoy, _, _), (codigo, rep, salida, _) = self.dos(pdf)
+        self.assertEqual(hoy["reason"], "ocr_text")
+        self.assertEqual(codigo, 0, salida)
+        self.assertTrue(rep["simple"])
+        self.assertEqual((rep["ocr_words_missing"], rep["ocr_lines_missing"]), (0, 0))
+        texto = pdf_a_word.docx_text(self.ruta("salida.docx"))
+        for w in ("solapadadistintaencimazeta", "p1xcue000"):
+            self.assertIn(w, texto)
+
+    def test_otros_rechazos_no_cambian(self):
+        pdf = self.ruta("t.pdf")
+        doc = pymupdf.open()
+        doc.new_page().insert_text((72, 90), "Texto girado de prueba", rotate=90)
+        doc.save(pdf)
+        self.assertEqual(self.convertir(pdf)[1], {"refused": "PDF_UNSUPPORTED", "reason": "rotated"})
+
+    def test_unir_secciones_de_pagina(self):
+        from docx import Document
+        from docx.enum.section import WD_SECTION
+        path = self.ruta("u.docx")
+        d = Document()
+        d.add_paragraph("pagina uno")
+        d.add_section(WD_SECTION.NEW_PAGE)
+        d.add_paragraph("dos arriba")
+        d.add_section(WD_SECTION.CONTINUOUS)
+        d.add_paragraph("dos izquierda")
+        d.add_section(WD_SECTION.NEW_COLUMN)
+        d.add_paragraph("dos derecha")
+        d.add_section(WD_SECTION.NEW_PAGE)
+        d.add_paragraph("pagina tres")
+        d.save(path)
+        self.assertEqual(pdf_a_word.merge_page_sections(path), [1])
+        d = Document(path)
+        self.assertEqual(len(d.sections), 3)
+        self.assertEqual([p.text for p in d.paragraphs if p.text],
+                         ["pagina uno", "dos arriba", "dos izquierda", "dos derecha", "pagina tres"])
+        antes = partes(path)
+        self.assertEqual(pdf_a_word.merge_page_sections(path), [])
+        self.assertEqual(partes(path), antes)  # sin secciones dentro de una página, no lo toca
+
+    def test_medida_geometrica_de_columnas(self):
+        doc = pymupdf.open()
+        texto = "palabra " * 4  # unos 150 pt: cada columna en su mitad
+        for tipo in ("dos", "una", "firmas"):
+            page = doc.new_page(width=595, height=842)
+            for i in range(40):
+                y = 80 + 16 * i
+                if tipo == "dos":
+                    page.insert_text((60, y), texto, fontsize=10)
+                    page.insert_text((320, y), texto, fontsize=10)
+                elif tipo == "una" or i < 30:
+                    page.insert_text((60, y), texto * 2, fontsize=10)
+                else:
+                    page.insert_text((60, y), "Fdo. uno", fontsize=10)
+                    page.insert_text((400, y), "Fdo. dos", fontsize=10)
+        doc.new_page()
+        pdf = self.ruta("g.pdf")
+        doc.save(pdf)
+        with pymupdf.open(pdf) as d:
+            medidas = [pdf_a_word.geometric_columns_share(page) for page in d]
+        self.assertGreater(medidas[0], 0.95)
+        self.assertEqual(medidas[1], 0)
+        self.assertLess(medidas[2], 0.3)
+        self.assertEqual(medidas[3], 0)
+
+    def test_numero_de_pagina_que_pasa_a_campo_no_cuenta_como_perdido(self):
+        self.assertTrue(pdf_a_word.page_number_word("11", 10, 40))
+        self.assertTrue(pdf_a_word.page_number_word("40", 10, 40))
+        self.assertFalse(pdf_a_word.page_number_word("12", 10, 40))
+        self.assertFalse(pdf_a_word.page_number_word("11a", 10, 40))
+        palabras = {"11": {10}, "40": {10, 11}, "12345": {10}}
+        self.assertEqual(pdf_a_word._missing_words(palabras, "", False, 40), 3)
+        self.assertEqual(pdf_a_word._missing_words(palabras, "", True, 40), 1)  # 12345 sí falta
+
+    def test_la_lectura_exacta_ve_lo_que_la_normal_junta(self):
+        # La banda de x11 comprimida con Tz: MuPDF lee «O0-A-0-B»; el texto exacto, el de Tesseract.
+        # Un .docx con la versión que MuPDF junta pasa missing_text y no trace_missing.
+        from docx import Document
+        pdf = self.ruta("b.pdf")
+        doc = pymupdf.open()
+        page = doc.new_page(width=595, height=842)
+        capa_ocr(doc, page, renglones("Cue", 10, 60, 80)
+                 + [(16, 700, 480, 0.06, ["O0000-AAAA-0000-BBBB"], [])])
+        doc.save(pdf)
+        with pymupdf.open(pdf) as d:
+            normal = [w[4] for w in d[0].get_text("words") if w[4].startswith("O")]
+        self.assertNotEqual(normal, ["O0000-AAAA-0000-BBBB"])
+        docx = self.ruta("j.docx")
+        w = Document()
+        w.add_paragraph(" ".join(" ".join(l[4]) for l in renglones("Cue", 10, 60, 80)) + " " + normal[0])
+        w.save(docx)
+        self.assertEqual(pdf_a_word.missing_text(pdf, [0], docx)[1], 0)
+        self.assertEqual(pdf_a_word.trace_missing(pdf, [0], docx)[1], 1)
+
+    def test_importe_que_se_sale_de_la_pagina(self):
+        # Como e16 escaneado: una línea del OCR que sale por el borde derecho; la lectura normal y
+        # pdf2docx recortan lo de fuera y el importe no llegaba al .docx sin que la comprobación de
+        # antes lo viera. Con el texto exacto, la conversión normal no lo entrega y el segundo
+        # intento lo da con el importe (aquí con pdf2docx; e16, en texto simple).
+        pdf = self.ruta("e.pdf")
+        doc = pymupdf.open()
+        page = doc.new_page(width=595, height=842)
+        capa_ocr(doc, page, renglones("Cue", 30, 60, 80)
+                 + [(60, 600, 11, 100, ["Juicio", "189,00"], [(520, 0)])])
+        doc.save(pdf)
+        hoy = primera_pasada(pdf, self.dir)
+        self.assertEqual((hoy["refused"], hoy["reason"], hoy["ocr_words_missing"]), ("PDF_UNSUPPORTED", "ocr_text", 0))
+        codigo, rep, salida, _ = self.convertir(pdf)
+        self.assertEqual(codigo, 0, salida)
+        self.assertTrue(rep["rescued"])
+        self.assertEqual(rep["exact_words_missing"], 0)
+        self.assertIn("18900", pdf_a_word.docx_text(self.ruta("salida.docx")))
+
+    def test_record_columns_deja_pdf2docx_como_estaba(self):
+        from pdf2docx.page.RawPage import RawPage
+        original = RawPage.parse_section
+        with pdf_a_word.record_columns():
+            self.assertIsNot(RawPage.parse_section, original)
+        self.assertIs(RawPage.parse_section, original)
+
+
+@unittest.skipUnless(os.path.isdir(BANCO), "sin pruebas-pdf/pdf-a-word (motor solo)")
+class SegundoIntentoBanco(Base):
+    """Los escaneos sintéticos de la web (x10-x12) y el banco: lo que la conversión normal entrega no
+    pasa por el segundo intento."""
+
+    def test_x10_escaneo_de_25_paginas_con_dos_bloques(self):
+        pdf = os.path.join(BANCO, "x10-escaneo-web-columnas.pdf")
+        self.assertEqual(primera_pasada(pdf, self.dir), {"refused": "PDF_UNSUPPORTED", "reason": "layout"})
+        codigo, rep, salida, _ = self.convertir(pdf)
+        self.assertEqual(codigo, 0, salida)
+        self.assertEqual((rep["pages"], rep["ocr_pages"], rep["layout_pages"], rep["columns_pages"],
+                          rep["odd_text_pages"], rep["simple"]), (25, 25, [7, 14, 21], 1, [10], False))
+        self.assertEqual((rep["ocr_words_missing"], rep["ocr_lines_missing"]), (0, 0))
+        texto = pdf_a_word.docx_text(self.ruta("salida.docx"))
+        self.assertLess(texto.find("partedemandante"), texto.find("partedemandada"))
+
+    def test_x11_escaneo_de_8_paginas_con_banda_al_margen(self):
+        pdf = os.path.join(BANCO, "x11-escaneo-web-margen.pdf")
+        hoy = primera_pasada(pdf, self.dir)
+        self.assertEqual((hoy["refused"], hoy["reason"], hoy["ocr_words_missing"], hoy["ocr_lines_missing"]),
+                         ("PDF_UNSUPPORTED", "ocr_text", 8, 8))
+        codigo, rep, salida, _ = self.convertir(pdf)
+        self.assertEqual(codigo, 0, salida)
+        self.assertEqual((rep["odd_text_pages"], rep["layout_pages"], rep["simple"]), ([4], [], False))
+        self.assertEqual((rep["ocr_words_missing"], rep["ocr_lines_missing"]), (0, 0))
+        # Con el código entero: la extracción normal de MuPDF da «O0-A-0-B» (junta los glifos iguales
+        # de la banda comprimida); el texto exacto, el de Tesseract.
+        self.assertIn("códigosegurodeverificacióno0000aaaa0000bbbb", pdf_a_word.docx_text(self.ruta("salida.docx")))
+        self.assertEqual(rep["exact_words_missing"], 0)
+
+    def test_x12_boletin_a_dos_columnas_se_rechaza(self):
+        pdf = os.path.join(BANCO, "x12-boletin-columnas-web.pdf")
+        # Antes de pdf2docx, por la geometría, ya en la conversión normal.
+        self.assertEqual(primera_pasada(pdf, self.dir),
+                         {"refused": "PDF_UNSUPPORTED", "reason": "layout", "columns_pages": 6})
+        self.assertEqual(self.convertir(pdf)[1], {"refused": "PDF_UNSUPPORTED", "reason": "layout", "columns_pages": 6})
+
+    def test_lo_que_hoy_convierte_no_pasa_por_el_segundo_intento(self):
+        for nombre in ("03-tablas-honorarios-plazos", "e07-demanda-40p", "x01-mixto-ocr", "x02-mixto-ocr-web",
+                       "x03-firmado-pdf-lib", "x04-pades-visible", "x05-pades-invisible", "x06-pades-dos-firmas",
+                       "x08-listas-pdf-lib", "x09-pades-una-linea"):
+            with self.subTest(nombre):
+                codigo, rep, salida, _ = self.convertir(os.path.join(BANCO, nombre + ".pdf"))
+                self.assertEqual((codigo, salida), (0, ""))
+                self.assertNotIn("refused", rep)
+                self.assertNotIn("rescued", rep)
 
 
 if __name__ == "__main__":

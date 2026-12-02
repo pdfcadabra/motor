@@ -553,6 +553,12 @@ Desde la versión 1.4.0.
   PDF y cuántas han pasado a notas de Word; `fake_tables`: líneas que pdf2docx había convertido
   en tabla y vuelven a ser texto; `lists`/`list_items`: listas de Word y sus elementos;
   `lists_not_converted`: listas que se quedan escritas; los tres a 0 con `--sin-listas-word`).
+  Desde la 1.6.0, si ha convertido en el segundo intento (ver abajo), además: `rescued` (`true`),
+  `layout_pages` (páginas, desde 1, pasadas a una columna: su orden de lectura puede cambiar),
+  `columns_pages` (de ellas, las que están a dos columnas de verdad), `odd_text_pages` (páginas con
+  texto anómalo del OCR reescrito), `simple` (`true` si el `.docx` es de texto simple) y
+  `exact_words`, `exact_words_missing`, `exact_spans`, `exact_spans_missing` (la comprobación con
+  el texto exacto).
   Si no:
   `{"refused": CÓDIGO, "reason": MOTIVO, ...}`, sin `SALIDA`:
 
@@ -567,7 +573,7 @@ Desde la versión 1.4.0.
   | `PDF_UNSUPPORTED` | `form` | Tiene campos de formulario distintos de los de firma (desde la 1.4.1, un PDF cuyos únicos campos son de firma se convierte, sin la firma, y el texto visible de una firma visible queda en el `.docx`). |
   | `PDF_UNSUPPORTED` | `rotated` | Alguna página con `/Rotate` o con más del 10 % de su texto visible girado. |
   | `PDF_UNSUPPORTED` | `images` | pdf2docx necesitaría OpenCV (dibujos vectoriales, imágenes giradas). |
-  | `PDF_UNSUPPORTED` | `layout` | pdf2docx no da una sección por página (por ejemplo, con varias columnas): sin el posprocesado, el `.docx` no se puede editar bien. Desde la 1.4.1, también un fallo inesperado del posprocesado (con `error_type`, el tipo de la excepción); sin memoria o sin disco sigue siendo un error. |
+  | `PDF_UNSUPPORTED` | `layout` | pdf2docx no da una sección por página (por ejemplo, con varias columnas): sin el posprocesado, el `.docx` no se puede editar bien. Desde la 1.4.1, también un fallo inesperado del posprocesado (con `error_type`, el tipo de la excepción); sin memoria o sin disco sigue siendo un error. Desde la 1.6.0, solo si tampoco convierte el segundo intento, o si más de la mitad de las páginas están a dos columnas de verdad (con `columns_pages`; se decide antes de convertir cuando basta la geometría del texto). |
 
 - Texto de un OCR: pdf2docx no lee el texto invisible, que es como deja un OCR su capa de
   texto sobre el escaneo. Una página escaneada con OCR es una con texto invisible y sin texto
@@ -577,8 +583,19 @@ Desde la versión 1.4.0.
   no tienen imágenes y su texto es visible: queda el texto, sin el escaneo (ni firmas ni sellos),
   `ocr` es `true` y `ocr_pages` dice cuántas. Después comprueba que todo el texto de esas páginas
   está en el `.docx`: cada palabra distinta (de dos caracteres o más) y cada línea (de cuatro letras
-  o más, seguida y sin cifras), sin espacios ni signos. Si falta algo (`ocr_words_missing` u
-  `ocr_lines_missing`), no entrega nada: `PDF_MIXED_SCAN` o `PDF_UNSUPPORTED` `ocr_text`.
+  o más, seguida y sin cifras), sin espacios ni signos. Desde la 1.6.0, también con el texto
+  exacto (los fragmentos tal como se dibujan: la extracción normal de MuPDF junta los glifos iguales
+  que caen en el mismo sitio), y el número de una página no cuenta como perdido si el `.docx` tiene
+  campos de número de página. Si falta algo (`ocr_words_missing` u `ocr_lines_missing`), no se
+  entrega lo convertido: segundo intento y, si tampoco, `PDF_MIXED_SCAN` o `PDF_UNSUPPORTED`
+  `ocr_text`.
+- Segundo intento (desde la 1.6.0), solo si la conversión rechaza por `layout` u `ocr_text`: las
+  páginas que pdf2docx ve a dos columnas se pasan a una (la columna izquierda entera antes que la
+  derecha) y se comprueba su texto como el del OCR; el texto anómalo del OCR (más de 3 veces el alto
+  de línea de su página, fuera de la página o girado: una banda vertical al margen) se escribe en
+  horizontal debajo del texto de su página; y si aun así falta texto de un OCR, un `.docx` de texto
+  simple (el texto exacto en párrafos, en el orden del OCR, con un salto de página por página),
+  comprobado con el texto exacto. Cambios: [`CHANGELOG.md`](CHANGELOG.md).
 - Memoria: límite de memoria virtual del proceso (`RLIMIT_AS`) = 0,7 × la del contenedor (cgroup
   v2 o v1; sin límite, la RAM) ÷ `MOTOR_MAX_JOBS`, el mismo reparto que el aviso previo de
   `apply`. Si se agota, `PDF_TOO_LARGE` `memory`.
